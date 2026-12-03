@@ -1,0 +1,6 @@
+{
+  "name": "ULTRON Voice Assistant",
+  "description": "Futuristic personal AI voice assistant powered by Gemini AI with Smart Memory, multilingual English/Hindi/Hinglish voice and text chat, task execution engine, and Android-ready permission workflows.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
