@@ -1,0 +1,15 @@
+{
+  "name": "ULTRON Voice Assistant",
+  "short_name": "ULTRON",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#060A12",
+  "theme_color": "#060A12",
+  "icons": [
+    {
+      "src": "/icon.png",
+      "sizes": "512x512",
+      "type": "image/png"
+    }
+  ]
+}
