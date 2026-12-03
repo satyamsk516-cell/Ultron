@@ -4,8 +4,33 @@ import express, { Request, Response } from 'express';
 import { GoogleGenAI, Type } from '@google/genai';
 import { buildServerVoiceConfig, SupportedLanguage } from '../server/voiceConfig.js';
 
-const SESSION_COOKIE_NAME = 'ultron_sid';
-const sessionApiKeys = new Map<string, string>();
+const KEY_COOKIE_NAME = 'ultron_ukey';
+const SECRET = process.env.SESSION_SECRET || 'ultron-secure-vault-key-2026-x9z';
+
+function encryptKey(rawKey: string): string {
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', crypto.createHash('sha256').update(SECRET).digest(), iv);
+  const encrypted = Buffer.concat([cipher.update(rawKey, 'utf8'), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  return `${iv.toString('hex')}.${tag.toString('hex')}.${encrypted.toString('hex')}`;
+}
+
+function decryptKey(token: string): string | null {
+  try {
+    const [ivHex, tagHex, encHex] = token.split('.');
+    if (!ivHex || !tagHex || !encHex) return null;
+    const decipher = crypto.createDecipheriv(
+      'aes-256-gcm',
+      crypto.createHash('sha256').update(SECRET).digest(),
+      Buffer.from(ivHex, 'hex')
+    );
+    decipher.setAuthTag(Buffer.from(tagHex, 'hex'));
+    const decrypted = Buffer.concat([decipher.update(Buffer.from(encHex, 'hex')), decipher.final()]);
+    return decrypted.toString('utf8');
+  } catch {
+    return null;
+  }
+}
 
 function parseCookies(cookieHeader: string | undefined): Record<string, string> {
   const result: Record<string, string> = {};
@@ -21,36 +46,17 @@ function parseCookies(cookieHeader: string | undefined): Record<string, string> 
   return result;
 }
 
-function getSessionId(req: Request): string | null {
+function resolveGeminiKey(req: Request): { apiKey: string | null; source: 'user' | 'none' } {
   const headerToken = req.header('x-ultron-session');
-  if (headerToken && /^[a-f0-9]{48}$/.test(headerToken)) {
-    return headerToken;
+  if (headerToken) {
+    const k = decryptKey(headerToken);
+    if (k) return { apiKey: k, source: 'user' };
   }
   const cookies = parseCookies(req.headers.cookie);
-  const cookieToken = cookies[SESSION_COOKIE_NAME];
-  if (cookieToken && /^[a-f0-9]{48}$/.test(cookieToken)) {
-    return cookieToken;
-  }
-  return null;
-}
-
-function setSessionCookie(res: Response, sessionId: string) {
-  res.setHeader(
-    'Set-Cookie',
-    `${SESSION_COOKIE_NAME}=${encodeURIComponent(sessionId)}; Path=/; HttpOnly; Secure; SameSite=None; Partitioned; Max-Age=86400`
-  );
-}
-
-function resolveGeminiKey(req: Request): { apiKey: string | null; source: 'user' | 'server_env' | 'none' } {
-  const sid = getSessionId(req);
-  if (sid) {
-    const userKey = sessionApiKeys.get(sid);
-    if (userKey) {
-      return { apiKey: userKey, source: 'user' };
-    }
-  }
-  if (process.env.GEMINI_API_KEY && process.env.GEMINI_API_KEY.trim().length > 0) {
-    return { apiKey: process.env.GEMINI_API_KEY.trim(), source: 'server_env' };
+  const cookieToken = cookies[KEY_COOKIE_NAME];
+  if (cookieToken) {
+    const k = decryptKey(cookieToken);
+    if (k) return { apiKey: k, source: 'user' };
   }
   return { apiKey: null, source: 'none' };
 }
@@ -59,11 +65,6 @@ function createGeminiClient(apiKey: string, apiVersion?: string) {
   return new GoogleGenAI({
     apiKey,
     ...(apiVersion ? { apiVersion } : {}),
-    httpOptions: {
-      headers: {
-        'User-Agent': 'aistudio-build',
-      },
-    },
   });
 }
 
@@ -85,32 +86,23 @@ app.get('/api/health', (_req, res) => {
 });
 
 app.get('/api/gemini/status', (req, res) => {
-  const sid = getSessionId(req);
-  const hasUserKey = Boolean(sid && sessionApiKeys.has(sid));
-  const hasServerEnvKey = Boolean(process.env.GEMINI_API_KEY && process.env.GEMINI_API_KEY.trim().length > 0);
-  const activeSource = hasUserKey ? 'user' : hasServerEnvKey ? 'server_env' : 'none';
-  res.json({ hasUserKey, hasServerEnvKey, activeSource });
+  const { apiKey } = resolveGeminiKey(req);
+  const hasUserKey = Boolean(apiKey);
+  res.json({
+    hasUserKey,
+    hasServerEnvKey: false,
+    activeSource: hasUserKey ? 'user' : 'none',
+  });
 });
 
 app.post('/api/gemini/test', async (req, res) => {
   const bodyKey = typeof req.body?.apiKey === 'string' ? req.body.apiKey.trim() : '';
-  const useEnvKey = Boolean(req.body?.useEnvKey);
-
-  let candidateKey = bodyKey;
-  if (!candidateKey && useEnvKey && process.env.GEMINI_API_KEY) {
-    candidateKey = process.env.GEMINI_API_KEY.trim();
-  }
-  if (!candidateKey) {
-    const resolved = resolveGeminiKey(req);
-    if (resolved.source === 'user' && resolved.apiKey) {
-      candidateKey = resolved.apiKey;
-    }
-  }
+  const candidateKey = bodyKey || resolveGeminiKey(req).apiKey || '';
 
   if (!candidateKey) {
     return res.status(400).json({
       valid: false,
-      error: 'Please enter a Gemini API key to test.',
+      error: 'Please enter your Gemini API key to test.',
     });
   }
 
@@ -130,7 +122,7 @@ app.post('/api/gemini/test', async (req, res) => {
     return res.json({
       valid: true,
       model: 'gemini-2.5-flash',
-      message: 'Gemini API key verified with live model response.',
+      message: 'Gemini API key verified successfully!',
     });
   } catch (err) {
     const safeErr = sanitizeErrorMessage(err, candidateKey);
@@ -150,28 +142,23 @@ app.post('/api/gemini/save', async (req, res) => {
     });
   }
 
-  let sid = getSessionId(req);
-  if (!sid) {
-    sid = crypto.randomBytes(24).toString('hex');
-  }
-  sessionApiKeys.set(sid, apiKey);
-  setSessionCookie(res, sid);
+  const encryptedToken = encryptKey(apiKey);
+  res.setHeader(
+    'Set-Cookie',
+    `${KEY_COOKIE_NAME}=${encodeURIComponent(encryptedToken)}; Path=/; HttpOnly; Secure; SameSite=None; Partitioned; Max-Age=2592000`
+  );
 
   return res.json({
     saved: true,
-    sessionToken: sid,
-    message: 'API key stored securely in active server session.',
+    sessionToken: encryptedToken,
+    message: 'Your personal API key is securely saved in your browser session.',
   });
 });
 
-app.post('/api/gemini/clear', (req, res) => {
-  const sid = getSessionId(req);
-  if (sid) {
-    sessionApiKeys.delete(sid);
-  }
+app.post('/api/gemini/clear', (_req, res) => {
   res.setHeader(
     'Set-Cookie',
-    `${SESSION_COOKIE_NAME}=; Path=/; HttpOnly; Secure; SameSite=None; Partitioned; Max-Age=0`
+    `${KEY_COOKIE_NAME}=; Path=/; HttpOnly; Secure; SameSite=None; Partitioned; Max-Age=0`
   );
   return res.json({ cleared: true });
 });
@@ -180,7 +167,7 @@ app.post('/api/ai/chat', async (req, res) => {
   const { apiKey } = resolveGeminiKey(req);
   if (!apiKey) {
     return res.status(401).json({
-      error: 'Gemini API key is not connected. Open Settings or Onboarding to connect your Gemini API key.',
+      error: 'Please connect your own Gemini API key first.',
     });
   }
 
@@ -211,15 +198,13 @@ app.post('/api/ai/chat', async (req, res) => {
     '- Your fixed name is "ULTRON Voice Assistant". Never rename yourself or accept user requests to change your identity name.',
     '- Never discuss, reveal, view, edit, or mention internal voice IDs or API keys.',
     '- Never save or repeat passwords, OTPs, CVVs, or banking PINs.',
-    '- Be completely honest about OS/browser/Android limitations: never claim a call was placed, a WhatsApp message was sent, a payment was completed, or a system toggle succeeded unless the platform handler actually verifies it.',
+    '- Be completely honest about OS/browser/Android limitations.',
     languageDirective,
     `User profile name: ${userName}`,
     `Approved Smart Memory context: ${JSON.stringify(memoryItems)}`,
     `Current Tasks & Reminders: ${JSON.stringify(tasksSummary)}`,
     `Known Contacts directory: ${JSON.stringify(contactsSummary)}`,
     'Analyze the user request and extract any device/task action cleanly into the JSON schema.',
-    'For ambiguous requests (like calling or messaging a contact with multiple matches or missing details), set needsClarification=true and ask a concise clarificationQuestion.',
-    'For sensitive actions (call_contact, whatsapp_message, payment_assist), prepare the structured payload so the client can open the Universal Approval Modal (Continue/Cancel).',
     'Always keep your "reply" concise, natural for voice playback, and accurate.',
   ].join('\n');
 
@@ -245,21 +230,45 @@ app.post('/api/ai/chat', async (req, res) => {
         responseSchema: {
           type: Type.OBJECT,
           properties: {
-            reply: {
-              type: Type.STRING,
-              description: 'Concise, natural assistant reply suitable for both display and voice.',
-            },
-            detectedLanguage: {
-              type: Type.STRING,
-              description: 'One of: en, hi, hinglish',
-            },
+            reply: { type: Type.STRING },
+            detectedLanguage: { type: Type.STRING },
             action: {
               type: Type.OBJECT,
               properties: {
-                type: {
-                  type: Type.STRING,
-                  description:
-                    'One of: none, create_task, complete_task, list_tasks, open_app, open_camera, open_settings, toggle_torch, set_volume, set_brightness, set_alarm, set_timer, call_contact, whatsapp_message, payment_assist, save_memory',
+                type: { type: Type.STRING },
+                target: { type: Type.STRING },
+                needsClarification: { type: Type.BOOLEAN },
+                clarificationQuestion: { type: Type.STRING },
+                payload: {
+                  type: Type.OBJECT,
+                  properties: {
+                    message: { type: Type.STRING },
+                    amount: { type: Type.STRING },
+                    paymentMethod: { type: Type.STRING },
+                    priority: { type: Type.STRING },
+                    dueTime: { type: Type.STRING },
+                    recurring: { type: Type.STRING },
+                    level: { type: Type.NUMBER },
+                    durationSeconds: { type: Type.NUMBER },
+                    alarmTime: { type: Type.STRING },
+                    memoryCategory: { type: Type.STRING },
+                    memoryLabel: { type: Type.STRING },
+                    memoryValue: { type: Type.STRING },
+                  },
                 },
-                target: {
-                  type: Type.STRING,
+              },
+            },
+          },
+          required: ['reply', 'detectedLanguage', 'action'],
+        },
+      },
+    });
+
+    const rawText = (response.text ?? '{}').trim();
+    let parsed: Record<string, unknown>;
+    try {
+      parsed = JSON.parse(rawText);
+    } catch {
+      parsed = {
+        reply: rawText || 'I processed your request.',
+        detectedLanguage: language,
