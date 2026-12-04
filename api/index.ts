@@ -1,11 +1,20 @@
-import 'dotenv/config';
 import crypto from 'node:crypto';
 import express, { Request, Response } from 'express';
 import { GoogleGenAI, Type } from '@google/genai';
-import { buildServerVoiceConfig, SupportedLanguage } from '../server/voiceConfig.js';
+
+type SupportedLanguage = 'en' | 'hi' | 'hinglish';
 
 const KEY_COOKIE_NAME = 'ultron_ukey';
 const SECRET = process.env.SESSION_SECRET || 'ultron-secure-vault-key-2026-x9z';
+
+function buildServerVoiceConfig(language: SupportedLanguage, speed: number, volume: number) {
+  return {
+    voiceId: 'pNInz6obpgDQGcFmaJgB',
+    geminiPrebuiltVoice: language === 'hi' ? 'Charon' : 'Fenrir',
+    speed: Math.min(1.5, Math.max(0.7, speed || 1.0)),
+    volume: Math.min(1.0, Math.max(0.1, volume || 0.9)),
+  };
+}
 
 function encryptKey(rawKey: string): string {
   const iv = crypto.randomBytes(12);
@@ -61,13 +70,6 @@ function resolveGeminiKey(req: Request): { apiKey: string | null; source: 'user'
   return { apiKey: null, source: 'none' };
 }
 
-function createGeminiClient(apiKey: string, apiVersion?: string) {
-  return new GoogleGenAI({
-    apiKey,
-    ...(apiVersion ? { apiVersion } : {}),
-  });
-}
-
 function sanitizeErrorMessage(err: unknown, keyToRedact?: string): string {
   let msg = err instanceof Error ? err.message : 'Unexpected server error occurred.';
   if (keyToRedact && keyToRedact.length > 6) {
@@ -107,7 +109,7 @@ app.post('/api/gemini/test', async (req, res) => {
   }
 
   try {
-    const ai = createGeminiClient(candidateKey);
+    const ai = new GoogleGenAI({ apiKey: candidateKey });
     const result = await ai.models.generateContent({
       model: 'gemini-2.5-flash',
       contents: 'Respond with exactly one word: READY',
@@ -151,7 +153,7 @@ app.post('/api/gemini/save', async (req, res) => {
   return res.json({
     saved: true,
     sessionToken: encryptedToken,
-    message: 'Your personal API key is securely saved in your browser session.',
+    message: 'Your personal API key is securely saved.',
   });
 });
 
@@ -220,7 +222,7 @@ app.post('/api/ai/chat', async (req, res) => {
   ];
 
   try {
-    const ai = createGeminiClient(apiKey);
+    const ai = new GoogleGenAI({ apiKey });
     const response = await ai.models.generateContent({
       model: 'gemini-2.5-flash',
       contents,
@@ -271,4 +273,3 @@ app.post('/api/ai/chat', async (req, res) => {
     } catch {
       parsed = {
         reply: rawText || 'I processed your request.',
-        detectedLanguage: language,
